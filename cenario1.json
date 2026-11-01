@@ -1,0 +1,10 @@
+{
+  "bootstrapper": "10.0.1.10",
+  "nos": {
+    "O1":  {"maquina": "S1",  "ip": "10.0.1.10",  "vizinhos": ["O5"]},
+    "O5":  {"maquina": "R5",  "ip": "10.2.5.2",   "vizinhos": ["O1", "O7", "O11", "O12"]},
+    "O7":  {"maquina": "PC2", "ip": "10.0.3.20",  "vizinhos": ["O5"]},
+    "O11": {"maquina": "PC5", "ip": "10.0.10.20", "vizinhos": ["O5"]},
+    "O12": {"maquina": "S2",  "ip": "10.0.6.10",  "vizinhos": ["O5"]}
+  }
+}
