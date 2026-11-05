@@ -91,7 +91,7 @@ class No:
             for v_id, v in self.vizinhos.items():
                 estado = "ativo" if v["ativo"] else "inativo"
                 atraso = f"{v['atraso']:.2f} ms" if v["atraso"] is not None else "-"
-                print(f"  {v_id:4} {v['ip']:12} {estado:8} atraso HELLO: {atraso}")
+                print(f"  {v_id:4} {v['ip']:15} {estado:8} atraso HELLO: {atraso}")
 
     def sair(self):
         for v in self.vizinhos.values():

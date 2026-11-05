@@ -2,9 +2,9 @@
   "bootstrapper": "10.0.1.10",
   "nos": {
     "O1":  {"maquina": "S1",  "ip": "10.0.1.10", "vizinhos": ["O2"]},
-    "O2":  {"maquina": "R1",  "ip": "10.1.2.1",  "vizinhos": ["O1", "O5", "O6"]},
-    "O5":  {"maquina": "R5",  "ip": "10.2.5.2",  "vizinhos": ["O2", "O6", "O4", "O12"]},
-    "O6":  {"maquina": "R3",  "ip": "10.2.3.2",  "vizinhos": ["O2", "O5", "O7"]},
+    "O2":  {"maquina": "R1",  "ip": "192.168.0.1",  "vizinhos": ["O1", "O5", "O6"]},
+    "O5":  {"maquina": "R5",  "ip": "192.168.0.14", "vizinhos": ["O2", "O6", "O4", "O12"]},
+    "O6":  {"maquina": "R3",  "ip": "192.168.0.6",  "vizinhos": ["O2", "O5", "O7"]},
     "O7":  {"maquina": "PC2", "ip": "10.0.3.20", "vizinhos": ["O6"]},
     "O4":  {"maquina": "PC7", "ip": "10.0.4.20", "vizinhos": ["O5"]},
     "O12": {"maquina": "S2",  "ip": "10.0.6.10", "vizinhos": ["O5"]}
