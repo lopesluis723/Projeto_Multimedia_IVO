@@ -1,3 +1,11 @@
+/!\ | IMPORTANTE 
+----------------------------------------------------------------------
+Link Para Passo a Passo 
+              
+https://claude.ai/artifact/EE9g7aFeF7GXiXXS9nRWNb
+
+----------------------------------------------------------------------
+
 # TP2 SPM (serviço OTT com overlay no CORE): ponto da situação
 
 Atualizado a 9 de novembro de 2026. A versão anterior deste texto (1 de novembro, feita pelo Luís) descrevia as Fases 0 e 1; esta acrescenta as Fases 2 a 5.
