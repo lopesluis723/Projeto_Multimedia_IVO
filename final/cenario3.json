@@ -1,0 +1,19 @@
+{
+  "descricao": "Cenario 3: overlay da Figura 1 do enunciado (2 servidores, 6 clientes, 5 nos intermedios). C4 fica no PC4 (O13).",
+  "bootstrapper": "10.0.1.10",
+  "nos": {
+    "O1":  {"maquina": "S1",  "papel": "servidor",   "ip": "10.0.1.10",    "vizinhos": ["O2"]},
+    "O2":  {"maquina": "R1",  "papel": "intermedio", "ip": "10.0.1.1",     "vizinhos": ["O1", "O3", "O4", "O5", "O6"]},
+    "O3":  {"maquina": "PC1", "papel": "cliente",    "ip": "10.0.1.20",    "vizinhos": ["O2"]},
+    "O4":  {"maquina": "PC7", "papel": "cliente",    "ip": "10.0.4.20",    "vizinhos": ["O2"]},
+    "O5":  {"maquina": "R5",  "papel": "intermedio", "ip": "192.168.0.14", "vizinhos": ["O2", "O6", "O9", "O10"]},
+    "O6":  {"maquina": "R3",  "papel": "intermedio", "ip": "10.0.3.1",     "vizinhos": ["O2", "O5", "O7", "O8", "O10"]},
+    "O7":  {"maquina": "PC2", "papel": "cliente",    "ip": "10.0.3.20",    "vizinhos": ["O6"]},
+    "O8":  {"maquina": "PC3", "papel": "cliente",    "ip": "10.0.3.21",    "vizinhos": ["O6"]},
+    "O9":  {"maquina": "R10", "papel": "intermedio", "ip": "10.0.10.1",    "vizinhos": ["O5", "O10", "O11"]},
+    "O10": {"maquina": "R6",  "papel": "intermedio", "ip": "10.0.6.1",     "vizinhos": ["O5", "O6", "O9", "O12", "O13"]},
+    "O11": {"maquina": "PC5", "papel": "cliente",    "ip": "10.0.10.20",   "vizinhos": ["O9"]},
+    "O12": {"maquina": "S2",  "papel": "servidor",   "ip": "10.0.6.10",    "vizinhos": ["O10", "O13"]},
+    "O13": {"maquina": "PC4", "papel": "cliente",    "ip": "10.0.6.20",    "vizinhos": ["O10", "O12"]}
+  }
+}

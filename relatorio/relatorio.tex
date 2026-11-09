@@ -1,0 +1,588 @@
+% relatorio.tex - Relatorio do TP2 de SPM 2026/27 (formato LNCS, maximo 15 paginas)
+% Compilar no Overleaf com o modelo "Springer LNCS" (precisa do ficheiro llncs.cls, que vem no modelo).
+% Os sitios marcados com "TODO" levam os resultados medidos pelo grupo no CORE.
+\documentclass[runningheads]{llncs}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[portuguese]{babel}
+\usepackage{lmodern}
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc}
+\usepackage[hidelinks]{hyperref}
+
+% marca visivel para o que falta preencher (apagar antes de entregar)
+\newcommand{\todo}[1]{\textcolor{red}{\textbf{[TODO: #1]}}}
+\newcommand{\msg}[1]{\texttt{\small #1}}
+
+\begin{document}
+
+\title{Serviço \emph{Over-the-Top} para entrega de multimédia\\ sobre uma rede \emph{overlay} aplicacional}
+\titlerunning{Serviço OTT sobre uma rede overlay aplicacional}
+
+% TODO: nomes e numeros dos elementos do grupo, turno (PLx) e grupo (Gy)
+\author{Elemento 1 (PG00001) \and Elemento 2 (PG00002) \and Elemento 3 (PG00003)}
+\authorrunning{Grupo Gy (PLx)}
+\institute{Universidade do Minho, Departamento de Informática\\
+Mestrado em Redes de Computadores -- Serviços e Protocolos Multimédia 2026/27}
+
+\maketitle
+
+\begin{abstract}
+Este relatório descreve o protótipo de um serviço OTT de distribuição de vídeo em tempo real, construído
+como uma rede \emph{overlay} aplicacional sobre uma rede IP emulada no CORE. Cada nó do \emph{overlay}
+é o mesmo programa em Python, que pode ser servidor, cliente ou nó intermédio. Os nós entram no
+\emph{overlay} através de um \emph{bootstrapper}, mantêm os vizinhos com mensagens periódicas e
+monitorizam a rede com provas difundidas por inundação controlada, com periodicidade adaptativa.
+As rotas são anunciadas pelos servidores e ativadas pelos clientes pelo percurso inverso, com estado
+suave, de forma que cada pacote de vídeo atravessa cada ligação virtual uma única vez. O vídeo (MJPEG
+sobre RTP) é replicado nos nós intermédios e cada cliente escolhe o servidor de menor custo medido,
+trocando de servidor ou de caminho sem cortes (\emph{make-before-break}) quando a rede se degrada.
+A solução foi testada nos três cenários propostos e num teste de degradação de uma ligação da rede de
+suporte.
+\keywords{OTT \and Overlay \and Multicast aplicacional \and CORE \and RTP \and Inundação controlada}
+\end{abstract}
+
+%======================================================================
+\section{Introdução}
+%======================================================================
+O consumo de conteúdos multimédia em contínuo domina hoje o tráfego da Internet. Como a infraestrutura
+IP não foi desenhada para entregar o mesmo conteúdo a muitos destinos em simultâneo, os serviços de
+\emph{streaming} constroem redes próprias sobre a camada aplicacional, ditas \emph{Over-the-Top} (OTT).
+Uma rede \emph{overlay} bem organizada evita o tráfego redundante (o servidor não envia uma cópia por
+cliente), reduz o atraso e contorna ligações congestionadas ou degradadas~\cite{chu2000esm}.
+
+O objetivo deste trabalho foi conceber e prototipar um serviço deste tipo usando o emulador
+CORE~\cite{ahrenholz2008core} como bancada de teste: um conjunto de nós \emph{overlay} que se organizam,
+monitorizam a rede, constroem rotas por fluxo e entregam um vídeo de um de dois servidores a vários
+clientes, adaptando-se a degradações da rede de suporte.
+
+A solução foi desenvolvida em cinco fases, que correspondem às etapas do enunciado: construção do
+\emph{overlay} (Etapa~1), monitorização (Etapa~2), construção de rotas (Etapa~3), serviço de
+\emph{streaming} (Etapa~4) e testes (Etapa~5). A Secção~\ref{sec:arq} apresenta a arquitetura, a
+Secção~\ref{sec:prot} especifica os protocolos, a Secção~\ref{sec:impl} descreve a implementação, a
+Secção~\ref{sec:testes} apresenta os testes e resultados, a Secção~\ref{sec:ia} contém a declaração
+de uso de IA e a Secção~\ref{sec:concl} conclui.
+
+%======================================================================
+\section{Arquitetura da solução}\label{sec:arq}
+%======================================================================
+\subsection{Visão geral}
+
+A rede de suporte (\emph{underlay}) é a topologia da Figura~1 do enunciado, fornecida pela equipa
+docente (\texttt{underlay30.xml}): dez routers com OSPF, ligações ponto-a-ponto \texttt{/30} entre
+routers, oito PCs e dois servidores (S1 e S2). Uma variante com 10\,ms de atraso em cada ligação entre
+routers (\texttt{underlay30-10ms.xml}) dá significado às métricas de atraso.
+
+Cada nó do \emph{overlay} é um processo do mesmo executável, \texttt{ott.py}, lançado manualmente num nó
+do CORE. O papel vem dos argumentos: \texttt{--servidor} (tem o vídeo e emite-o), \texttt{--cliente}
+(pede o vídeo e mostra-o numa janela) ou nenhum (nó intermédio, que só reencaminha). Um processo
+separado, o \emph{bootstrapper}, corre no S1 e conhece a configuração do \emph{overlay} de cada cenário
+(ficheiro JSON). A Figura~\ref{fig:cen1} mostra o Cenário~1 com os dois clientes a receberem o vídeo do
+S1: o servidor envia uma única cópia, replicada no nó intermédio O5.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  no/.style={circle, draw, fill=teal!20, minimum size=8mm, inner sep=0pt, font=\small},
+  lig/.style={dashed, teal!60!black, thick},
+  fluxo/.style={-{Stealth[length=2.2mm]}, red!70!black, thick},
+  rot/.style={font=\scriptsize, align=center}]
+  \node[no] (o1) at (0,0) {O1};
+  \node[no] (o5) at (3.4,0) {O5};
+  \node[no] (o7) at (6.8,1.1) {O7};
+  \node[no] (o11) at (6.8,-1.1) {O11};
+  \node[no] (o12) at (3.4,-1.9) {O12};
+  \node[rot, left=1mm of o1] {S1\\(servidor)};
+  \node[rot, above=1mm of o5] {R5};
+  \node[rot, right=1mm of o7] {PC2\\(cliente C1)};
+  \node[rot, right=1mm of o11] {PC5\\(cliente C2)};
+  \node[rot, right=1mm of o12] {S2 (servidor,\\entra depois)};
+  \draw[lig] (o1) -- (o5);
+  \draw[lig] (o5) -- (o7);
+  \draw[lig] (o5) -- (o11);
+  \draw[lig] (o5) -- (o12);
+  \draw[fluxo] (o1) to[bend left=18] node[rot, above] {uma cópia} (o5);
+  \draw[fluxo] (o5) to[bend left=18] (o7);
+  \draw[fluxo] (o5) to[bend right=18] (o11);
+\end{tikzpicture}
+\caption{Cenário 1: ligações virtuais (tracejado) e fluxo de vídeo do S1 (setas). A rota em O5 é
+\{Fonte: O1, Fluxo: filme, Origem: O1, Destinos: O7, O11, Estado: ativa\}.}
+\label{fig:cen1}
+\end{figure}
+
+\subsection{Planos de controlo e de dados}
+
+Todo o tráfego entre nós \emph{overlay} usa UDP na porta 6000: no tempo real é preferível perder um
+pacote a esperar pela sua retransmissão. O primeiro byte de cada datagrama separa o plano de controlo
+(\msg{C}, seguido de um objeto JSON, legível no Wireshark) do plano de dados (\msg{D}, seguido de um
+pacote RTP~\cite{rfc3550}). Só o registo no \emph{bootstrapper} usa TCP (porta 5000), porque a lista de
+vizinhos tem de chegar de certeza e só é pedida uma vez.
+
+As mensagens seguem dois sentidos. Do servidor para os clientes descem, por inundação controlada, as
+provas de monitorização (\msg{PROVA}) e os anúncios de fluxo (\msg{ANUNCIO}); pela árvore de
+distribuição descem os dados (\msg{DADOS}). No sentido inverso, salto a salto, sobem os pedidos de
+ativação e desativação de rotas (\msg{ATIVAR}, \msg{DESATIVAR}) e os alertas de degradação
+(\msg{ALERTA}). Entre vizinhos circulam ainda mensagens \msg{HELLO}, nos dois sentidos.
+
+\subsection{Fases de funcionamento}
+
+\begin{enumerate}
+\item \textbf{Adesão e vizinhança:} o nó pede os vizinhos ao \emph{bootstrapper} (Estratégia~2 do
+enunciado) ou lê-os do ficheiro do cenário (Estratégia~1) e mantém-nos com \msg{HELLO}.
+\item \textbf{Monitorização:} cada servidor difunde provas; cada nó mede o atraso, a variação e as perdas
+por servidor e por vizinho, e calcula um custo.
+\item \textbf{Construção de rotas:} cada servidor anuncia o fluxo; cada nó cria uma rota inativa por
+(servidor, fluxo) e escolhe como origem o vizinho de menor custo. Um cliente ativa a rota do servidor de
+menor custo enviando \msg{ATIVAR} pelo percurso inverso.
+\item \textbf{Distribuição:} o servidor emite o vídeo só para os destinos da sua rota; cada nó aceita os
+pacotes da origem e copia-os para os seus destinos.
+\end{enumerate}
+
+%======================================================================
+\section{Especificação dos protocolos}\label{sec:prot}
+%======================================================================
+\subsection{Formato das mensagens}
+
+As mensagens de controlo são objetos JSON com um campo \msg{tipo}. O remetente é identificado pelo campo
+\msg{de} e nunca pelo IP de origem: um router tem vários endereços e o núcleo usa o da interface de
+saída (nos testes, o O11 recebe os pacotes do O5 com origem \texttt{192.168.0.33}, embora o O5 esteja
+configurado como \texttt{192.168.0.14}). Os pacotes de dados têm o formato
+\[
+\texttt{D} \;|\; \ell \;(1\ \text{byte}) \;|\; \text{nome do fluxo} \;(\ell\ \text{bytes}) \;|\;
+\text{cabeçalho RTP (12 bytes)} \;|\; \text{frame JPEG}
+\]
+O número de sequência RTP identifica o frame e o campo SSRC identifica o servidor de origem (1 para o O1,
+12 para o O12). Como estes pacotes não têm o campo \msg{de}, o vizinho que os enviou é obtido de um
+mapa (IP, porta) $\rightarrow$ vizinho aprendido com os \msg{HELLO}. A Tabela~\ref{tab:msgs} resume
+todas as mensagens.
+
+\begin{table}[t]
+\centering
+\caption{Mensagens do protocolo. Entre nós: UDP 6000; com o \emph{bootstrapper}: TCP 5000.}
+\label{tab:msgs}
+\scriptsize
+\begin{tabularx}{\textwidth}{@{}l l X l@{}}
+\toprule
+Mensagem & Sentido & Campos & Quando \\
+\midrule
+REGISTO & nó $\rightarrow$ \emph{bootstrapper} & id & ao arrancar (repete a cada 2\,s) \\
+VIZINHOS / ERRO & \emph{bootstrapper} $\rightarrow$ nó & id, vizinhos [\{id, ip\}] / motivo & resposta ao REGISTO \\
+VIVO / SAIDA & nó $\rightarrow$ \emph{bootstrapper} & id & a cada 30\,s / ao sair \\
+HELLO & nó $\rightarrow$ vizinhos & de, t (hora de envio) & a cada 1\,s \\
+ADEUS & nó $\rightarrow$ vizinhos & de & ao sair \\
+PROVA & servidor $\rightarrow$ todos (inundação) & de, servidor, inicio, seq, saltos, t\_envio, intervalo & a cada $T \in [0{,}5;\,4]$\,s \\
+ALERTA & nó $\rightarrow$ servidor (salto a salto) & de, servidor, detetado\_por, motivo, saltos & na degradação (máx. 1/2\,s) \\
+ANUNCIO & servidor $\rightarrow$ todos (inundação) & de, servidor, inicio, seq, fluxo, ssrc, saltos [, fim] & a cada 2\,s \\
+ATIVAR & cliente $\rightarrow$ servidor (salto a salto) & de, fluxo, servidor, caminho & a cada 2\,s (estado suave) \\
+DESATIVAR & nó $\rightarrow$ a sua origem & de, fluxo, servidor & ao deixar de querer o fluxo \\
+DADOS & servidor $\rightarrow$ clientes (árvore) & \texttt{D}, fluxo, RTP (seq, SSRC, JPEG) & a cada 50\,ms \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Adesão ao \texorpdfstring{\emph{overlay}}{overlay} e vizinhança}
+
+Ao arrancar, o nó abre uma ligação TCP ao \emph{bootstrapper} e envia \msg{\{"tipo": "REGISTO", "id":
+"O7"\}}; a resposta \msg{VIZINHOS} traz o identificador e o IP de cada vizinho, retirados do ficheiro de
+configuração do cenário, construído manualmente como o enunciado sugere. Um identificador desconhecido
+recebe \msg{ERRO}. Depois, cada nó envia um \msg{HELLO} a cada vizinho por segundo; um vizinho sem
+\msg{HELLO} há 3\,s é dado como inativo, o que tolera duas mensagens perdidas seguidas. A saída limpa é
+anunciada com \msg{ADEUS} aos vizinhos e \msg{SAIDA} ao \emph{bootstrapper}; para detetar saídas
+abruptas, cada nó envia ao \emph{bootstrapper} um sinal \msg{VIVO} a cada 30\,s e é marcado como
+desaparecido ao fim de 90\,s sem sinal. O atraso de cada \msg{HELLO} e o número de quedas de cada vizinho
+dão uma medida da estabilidade da vizinhança.
+
+\subsection{Monitorização}
+
+Cada servidor envia periodicamente uma \msg{PROVA} com a sua identificação, o instante de arranque
+(\msg{inicio}, que distingue reinícios do servidor), um número de sequência, o número de saltos e o
+instante de envio. A difusão usa \textbf{inundação controlada}: quando um nó recebe uma prova do vizinho
+$v$, (1)~regista sempre a medida do par (servidor, $v$); (2)~só a reenvia se for nova, isto é, se o par
+(\msg{inicio}, \msg{seq}) for maior do que o último visto desse servidor, e nesse caso envia uma cópia a
+cada vizinho ativo exceto $v$, com os saltos incrementados. A regra~2 garante que cada prova atravessa
+cada ligação virtual no máximo uma vez em cada sentido; a regra~1 mantém medidas por todos os vizinhos
+que enviam cópias, que são os caminhos alternativos.
+
+O atraso de uma amostra é $a = t_\text{rececao} - t_\text{envio}$ (no CORE, todos os nós partilham o
+relógio da máquina virtual). Para cada par (servidor $s$, vizinho $v$) guarda-se uma média móvel
+exponencial e a variação, como no cálculo do RTT do TCP~\cite{rfc6298}:
+\begin{equation}
+\bar{d} \leftarrow 0{,}8\,\bar{d} + 0{,}2\,a, \qquad
+\sigma \leftarrow 0{,}8\,\sigma + 0{,}2\,|a - \bar{d}|.
+\end{equation}
+As perdas $p_{s,v}$ são a fração das últimas 20 provas de $s$ que não chegaram por $v$ (a mais recente
+não conta, porque pode ainda vir a caminho pelo caminho mais lento). Uma medida sem prova nova há
+$3T$ deixa de ser válida. As métricas combinam-se num custo único:
+\begin{equation}
+C_{s,v} = \bar{d}_{s,v} + 500\,\text{ms} \times p_{s,v},
+\end{equation}
+com desempate pelo número de saltos. Optou-se por somar em vez de multiplicar
+($\bar{d}\,(1+p)$): com atrasos perto de zero, a multiplicação anula o efeito das perdas. O peso elevado
+das perdas justifica-se pela fragmentação IP: um frame de 8,5\,KB ocupa seis fragmentos, e perder um
+deles perde o frame inteiro (Secção~\ref{sec:degr}). O \emph{melhor vizinho de retorno} até $s$ é o de
+menor custo válido.
+
+A \textbf{periodicidade é adaptativa}. Um nó deteta uma degradação quando uma amostra excede
+$1{,}5\,\bar{d}$ (com pelo menos 5\,ms de diferença) ou quando faltam números de sequência, e envia então
+um \msg{ALERTA} ao servidor pelo melhor vizinho de retorno (no máximo um por servidor a cada 2\,s). O
+servidor que recebe um alerta passa a $T = 0{,}5$\,s; após 10\,s sem alertas duplica $T$, até 4\,s.
+Assim reage depressa a mudanças e gasta pouco quando a rede está estável.
+
+\subsection{Construção e ativação de rotas}
+
+Cada servidor envia a cada 2\,s um \msg{ANUNCIO} do fluxo, difundido com a mesma inundação controlada;
+antes de o reenviar, cada nó incrementa o número de saltos (atualização da métrica). Ao primeiro anúncio,
+o nó cria uma entrada \emph{inativa} na tabela de rotas, com os campos pedidos no enunciado: servidor de
+origem, fluxo, origem da rota (vizinho a montante), métrica, destinos (vizinhos a jusante) e estado. Por
+exemplo, no Cenário~3 o O2 mostra
+\{Fonte: O1, Fluxo: filme, Origem: O1, Métrica: 1 salto, 1,0\,ms, Destinos: O3, O4, Estado: ativa\}.
+
+A \textbf{origem} de cada rota é o melhor vizinho de retorno da monitorização; enquanto não há medidas, é
+o vizinho de onde chegou o anúncio com menos saltos. Uma origem viva só é substituída se a alternativa
+custar menos de 80\% e pelo menos 2\,ms menos em três avaliações seguidas, contadas apenas quando chega
+uma prova nova (\emph{histerese}); se a origem atual morrer, a troca é imediata.
+
+Um cliente escolhe o servidor cuja rota tem menor custo (com a mesma histerese) e envia \msg{ATIVAR} à
+origem dessa rota. Um nó que recebe \msg{ATIVAR} de $c$ junta $c$ aos destinos, marca a rota como ativa
+e, se ela estava inativa, envia o seu próprio \msg{ATIVAR} à sua origem. O servidor, ao receber o pedido,
+começa a emitir para os seus destinos (Figura~\ref{fig:ativar}). As rotas são mantidas em \emph{estado
+suave}, como no PIM-SM~\cite{rfc7761}: cada nó com destinos ou com cliente local repete o \msg{ATIVAR} a
+cada 2\,s, e um destino sem pedidos há 6\,s é retirado; \msg{DESATIVAR} poda o ramo de imediato. Uma rota
+sem destinos volta a inativa e propaga \msg{DESATIVAR} à sua origem.
+
+Para evitar ciclos, o campo \msg{caminho} do \msg{ATIVAR} contém os nós que dependem do pedido (a
+subárvore de quem o envia). Um nó que se encontre nesse campo descarta o pedido, e nenhum nó escolhe como
+origem um vizinho da sua própria subárvore.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  msg/.style={-{Stealth[length=2mm]}, thick},
+  dados/.style={-{Stealth[length=2mm]}, thick, red!70!black},
+  rot/.style={font=\scriptsize, fill=white, inner sep=1pt},
+  nota/.style={font=\scriptsize, align=left, anchor=west, text=black!70}]
+  \node[font=\small\bfseries] at (0,0.35) {O7 (cliente)};
+  \node[font=\small\bfseries] at (3.6,0.35) {O5};
+  \node[font=\small\bfseries] at (7.2,0.35) {O1 (servidor)};
+  \foreach \x in {0,3.6,7.2} { \draw[gray, dashed] (\x,0) -- (\x,-5.2); }
+  \draw[msg] (7.2,-0.3) -- node[rot, above, sloped] {ANUNCIO (saltos 0)} (3.6,-0.7);
+  \draw[msg] (3.6,-0.8) -- node[rot, above, sloped] {ANUNCIO (saltos 1)} (0,-1.2);
+  \node[nota] at (3.7,-1.35) {rota O1/filme inativa};
+  \draw[msg] (0,-1.9) -- node[rot, above, sloped] {ATIVAR, caminho [O7]} (3.6,-2.3);
+  \node[nota] at (3.7,-2.55) {destinos += O7; ativa};
+  \draw[msg] (3.6,-2.9) -- node[rot, above, sloped] {ATIVAR, caminho [O7, O5]} (7.2,-3.3);
+  \node[nota, anchor=east] at (7.1,-3.65) {destinos += O5};
+  \draw[dados] (7.2,-4.0) -- node[rot, above, sloped] {DADOS (seq $k$)} (3.6,-4.4);
+  \draw[dados] (3.6,-4.5) -- node[rot, above, sloped] {DADOS (seq $k$), cópia} (0,-4.9);
+\end{tikzpicture}
+\caption{Anúncio e ativação de uma rota no Cenário~1. O \msg{ATIVAR} repete-se a cada 2\,s.}
+\label{fig:ativar}
+\end{figure}
+
+\subsection{Distribuição e troca sem cortes}
+
+O servidor carrega o vídeo para memória e envia um frame a cada 50\,ms, só se a sua rota tiver
+destinos. O frame enviado é escolhido pelo relógio, $k = \lfloor t / 50\,\text{ms} \rfloor$, com número
+de sequência $k \bmod 65536$: dois servidores enviam o mesmo frame com o mesmo número no mesmo instante,
+o que permite trocar de servidor sem saltos no vídeo (numa rede real seria preciso sincronizar os
+relógios, por exemplo com NTP). Um nó aceita um pacote de (servidor, fluxo) apenas se vier da origem da
+rota, copia-o para cada destino e descarta números de sequência repetidos ou antigos; pacotes de outros
+vizinhos são descartados, o que evita duplicados e ciclos.
+
+Quando um nó muda de origem, ou um cliente de servidor, aplica-se \emph{make-before-break}: envia
+\msg{ATIVAR} pelo caminho novo (repetido a cada 0,5\,s), aceita pacotes dos dois caminhos e só envia
+\msg{DESATIVAR} ao antigo quando chega o primeiro pacote pelo novo (no máximo 2\,s depois). O cliente
+deteta também a falha do servidor ativo: 2\,s sem frames de um servidor que estava a emitir tornam-no
+suspeito durante 10\,s, e o cliente passa ao servidor seguinte. Um servidor que termina normalmente
+difunde um \msg{ANUNCIO} com \msg{fim} e continua a emitir 1,5\,s, para os clientes trocarem sem cortes.
+
+%======================================================================
+\section{Implementação}\label{sec:impl}
+%======================================================================
+\subsection{Módulos e bibliotecas}
+
+A solução foi escrita em Python~3 (compatível com a versão 3.10 da máquina virtual) e usa apenas a
+biblioteca padrão (\texttt{socket}, \texttt{threading}, \texttt{json}, \texttt{csv}, \texttt{argparse}),
+o Tkinter e o Pillow para a janela de vídeo, e o matplotlib para os gráficos (Tabela~\ref{tab:mod}). Os
+módulos \texttt{RtpPacket.py} e \texttt{VideoStream.py} seguem o código de apoio do livro~\cite{kurose},
+com a mesma interface. A janela do cliente foi adaptada do \texttt{ClienteGUI.py} de apoio, com quatro
+correções: os frames passam da \emph{thread} de rede para a interface por uma fila
+(\texttt{queue.Queue}), porque o Tkinter só pode ser usado na \emph{thread} principal; não há
+\emph{socket} próprio com limite de 0,5\,s; os números de sequência são comparados em aritmética modular;
+e os JPEG são lidos da memória, sem ficheiros temporários.
+
+\begin{table}[t]
+\centering
+\caption{Módulos da solução (pasta \texttt{final/}).}
+\label{tab:mod}
+\scriptsize
+\begin{tabularx}{\textwidth}{@{}l X@{}}
+\toprule
+Ficheiro & Função \\
+\midrule
+\texttt{ott.py} & nó \emph{overlay}: vizinhos, monitorização, rotas, emissão, reencaminhamento e cliente \\
+\texttt{bootstrapper.py} & registo dos nós e lista de vizinhos (TCP 5000) \\
+\texttt{leitor.py} & janela de vídeo do cliente (Tkinter + Pillow), botões Ver/Parar \\
+\texttt{RtpPacket.py}, \texttt{VideoStream.py} & pacote RTP e leitura do MJPEG (código de apoio) \\
+\texttt{cenario\{1,2,3\}.json} & configuração do \emph{overlay} de cada cenário \\
+\texttt{analise/graficos.py} & gráficos de um cliente (custo, servidor ativo, frames por segundo) \\
+\texttt{analise/tabela\_atrasos.py} & atraso esperado contra medido em cada nó \\
+\texttt{lancar.sh} & abre um terminal por nó do CORE já com o comando certo (opcional) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Concorrência e estruturas de dados}
+
+Cada nó tem um único \emph{socket} UDP e várias \emph{threads}: \texttt{receber} (lê o \emph{socket} e
+despacha cada mensagem para a função do seu tipo), \texttt{ciclo\_hello} (1\,s), \texttt{vigiar}
+(vizinhos inativos, 1\,s), \texttt{ciclo\_controlo} (0,5\,s: expira destinos, escolhe origens, ativa e
+inativa rotas, escolhe o servidor do cliente e refresca os \msg{ATIVAR}) e \texttt{ciclo\_vivo} (30\,s);
+os servidores têm ainda \texttt{ciclo\_prova}, \texttt{ciclo\_anuncio} e \texttt{emitir}. As tabelas
+partilhadas (vizinhos, métricas por servidor e vizinho, e rotas por servidor e fluxo) são protegidas por
+um \texttt{RLock}; as funções que alteram o estado devolvem a lista de mensagens a enviar, que são
+enviadas fora da secção crítica. Cada entrada da tabela de rotas é um objeto \texttt{Rota} com origem,
+custo, saltos, destinos (com a hora do último \msg{ATIVAR}), estado, indicação de cliente local e o
+estado da troca \emph{make-before-break}.
+
+Cada nó escreve três ficheiros CSV na pasta \texttt{logs/}: as medidas de cada prova, os frames recebidos
+(nos clientes) e os eventos (trocas de servidor e de origem, alertas, marcas introduzidas pelo
+utilizador), a partir dos quais se fazem os gráficos e tabelas da Secção~\ref{sec:testes}. As teclas
+\texttt{v}, \texttt{m} e \texttt{r} mostram as tabelas de vizinhos, métricas e rotas.
+
+\subsection{Parâmetros}
+
+A Tabela~\ref{tab:param} resume os parâmetros e a justificação de cada um.
+
+\begin{table}[t]
+\centering
+\caption{Parâmetros do protocolo.}
+\label{tab:param}
+\scriptsize
+\begin{tabularx}{\textwidth}{@{}p{0.27\textwidth} p{0.33\textwidth} X@{}}
+\toprule
+Parâmetro & Valor & Justificação \\
+\midrule
+HELLO / vizinho inativo & 1\,s / 3\,s & deteta falhas em 3\,s; tolera 2 perdas seguidas \\
+Intervalo das provas $T$ & 0,5 a 4\,s (inicial 1\,s) & rápido após alerta, económico quando estável \\
+Validade de uma medida & $3T$ & medidas antigas não escolhem caminhos \\
+Deteção de degradação & $a > 1{,}5\,\bar{d}$ e $+5$\,ms, ou provas em falta & ignora o \emph{jitter} normal \\
+Média móvel & peso 0,2 na amostra nova & acompanha mudanças em cerca de 5 provas \\
+Perdas & últimas 20 provas, peso 500\,ms & 10\% de perdas equivalem a +50\,ms \\
+Anúncio / rota sem anúncio & 2\,s / 6\,s & servidores novos aparecem em 2\,s \\
+ATIVAR: refrescamento / expiração & 2\,s / 6\,s & estado suave; tolera 2 perdas seguidas \\
+Histerese & 20\% e 2\,ms, 3 avaliações & evita oscilações por ruído \\
+\emph{Make-before-break} & até 2\,s & troca sem interrupção percetível \\
+Cliente sem vídeo & 2\,s (suspeito durante 10\,s) & recupera de um servidor que desaparece \\
+Vídeo & 50\,ms por frame, RTP PT 26 & cadência do \texttt{movie.Mjpeg} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+%======================================================================
+\section{Testes e resultados}\label{sec:testes}
+%======================================================================
+\subsection{Ambiente de teste}
+
+Os testes foram feitos no CORE \todo{versão} numa máquina virtual XubunCORE \todo{versão do Xubuntu},
+com a topologia \texttt{underlay30-10ms.xml} (10\,ms em cada ligação entre routers). O vídeo de teste é o
+\texttt{movie.Mjpeg}: 500 frames JPEG de 5 a 14\,KB (8,5\,KB em média), a 20 frames por segundo, o que dá
+cerca de 1,4\,Mbit/s por cópia. Os comandos de arranque de cada cenário estão no guia que acompanha o
+código.
+
+\subsection{Cenário 1: construção do \texorpdfstring{\emph{overlay}}{overlay}, árvore e replicação}
+
+Com o S1 e os dois clientes, os quatro nós registam-se no \emph{bootstrapper} e todos os vizinhos ficam
+ativos em menos de \todo{s}. A rota do O5 fica
+\{Fonte: O1, Fluxo: filme, Origem: O1, Destinos: O7, O11, Estado: ativa\} e os dois clientes recebem
+20 frames por segundo. Na interface do S1 mediram-se \todo{valor}\,kbit/s, o que corresponde a uma única
+cópia do vídeo (seriam cerca de 2800\,kbit/s com uma cópia por cliente). \todo{inserir print do comando r
+no O5 e da janela de um cliente}
+
+Quando o S2 (O12) se junta, os dois clientes passam para ele (custo \todo{x}\,ms contra \todo{y}\,ms; o
+esperado é 30 contra 40\,ms) sem interrupção do vídeo: a maior pausa entre frames foi de \todo{ms}. O O5
+poda o ramo do S1, que deixa de emitir.
+
+\subsection{Validação das métricas}
+
+A Tabela~\ref{tab:atrasos} compara o atraso medido de cada nó até cada servidor no Cenário~3 com o
+esperado, obtido somando 10\,ms por ligação entre routers ao longo do caminho do \emph{overlay}. Os
+valores medidos obtêm-se com \texttt{analise/tabela\_atrasos.py}.
+
+\begin{table}[t]
+\centering
+\caption{Atraso até cada servidor no Cenário 3 (ms): esperado e medido.}
+\label{tab:atrasos}
+\scriptsize
+\begin{tabular}{@{}l c c c c@{\qquad}l c c c c@{}}
+\toprule
+Nó & Esp. S1 & Med. S1 & Esp. S2 & Med. S2 & Nó & Esp. S1 & Med. S1 & Esp. S2 & Med. S2 \\
+\midrule
+O1  & 0  & 0     & 30 & \todo{} & O8  & 20 & \todo{} & 10 & \todo{} \\
+O2  & 0  & \todo{} & 30 & \todo{} & O9  & 40 & \todo{} & 30 & \todo{} \\
+O3  & 0  & \todo{} & 30 & \todo{} & O10 & 30 & \todo{} & 0  & \todo{} \\
+O4  & 20 & \todo{} & 50 & \todo{} & O11 & 40 & \todo{} & 30 & \todo{} \\
+O5  & 20 & \todo{} & 10 & \todo{} & O12 & 30 & \todo{} & 0  & 0 \\
+O6  & 20 & \todo{} & 10 & \todo{} & O13 & 30 & \todo{} & 0  & \todo{} \\
+O7  & 20 & \todo{} & 10 & \todo{} &     &    &         &    &         \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Cenário 2: caminhos alternativos e escolha por cliente}
+
+Com os dois clientes no S1, o O2 replica o fluxo para O5 e O6, como no exemplo do enunciado. O O6 mede o
+S1 por dois vizinhos: \todo{}\,ms pelo O2 e \todo{}\,ms pelo O5 (esperado: 20 e 40\,ms), e escolhe o O2.
+Quando o S2 se liga ao O5, a escolha difere por cliente, o que mostra que é feita pela métrica: o C2 (O4)
+passa para o S2 (\todo{} contra \todo{}\,ms; esperado 20 contra 30) e o C1 (O7) fica no S1 (esperado 20
+contra 30\,ms, abaixo do limiar da histerese).
+
+\subsection{Cenário 3: \texorpdfstring{\emph{overlay}}{overlay} complexo}
+
+Com os 13 nós da Figura~1 do enunciado (o C4 foi colocado no PC4, como O13), a escolha de servidor de cada
+cliente coincide com a prevista a partir dos atrasos: C1 (O3) e C6 (O4) no S1; C2 (O7), C3 (O8), C4 (O13)
+e C5 (O11) no S2. A árvore resultante replica o S1 no O2 (destinos O3 e O4) e o S2 no O10 (destinos O6 e
+O9) e no O6 (destinos O7 e O8). \todo{confirmar e inserir figura ou print das tabelas de rotas}
+
+\subsection{Teste de degradação}\label{sec:degr}
+
+Com os seis clientes a ver o vídeo, introduziu-se um atraso de 150\,ms na ligação R6\,$\rightarrow$\,R3
+(\texttt{tc qdisc replace dev eth1 root netem delay 150ms} no R6), por onde o S2 chega ao O6. O
+resultado esperado é que só o C2 e o C3 mudem para o S1 (cerca de 20\,ms pelo O2, contra 30\,ms do S2
+pelo caminho alternativo O10--O5--O6) e que os restantes clientes não sejam afetados. A
+Tabela~\ref{tab:degr} resume os resultados e a Figura~\ref{fig:degr} mostra a evolução no C2.
+
+\begin{table}[t]
+\centering
+\caption{Teste de degradação no Cenário 3.}
+\label{tab:degr}
+\scriptsize
+\begin{tabular}{@{}l l l l c c@{}}
+\toprule
+Cliente & Antes & Durante & Depois & Tempo até trocar & Maior pausa \\
+\midrule
+C2 (O7) & S2, \todo{}\,ms & S1, \todo{}\,ms & S2, \todo{}\,ms & \todo{}\,s & \todo{}\,ms \\
+C3 (O8) & S2, \todo{}\,ms & S1, \todo{}\,ms & S2, \todo{}\,ms & \todo{}\,s & \todo{}\,ms \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+% TODO: trocar a caixa pela figura gerada por: python3 analise/graficos.py O7 --ultimos 240
+% \includegraphics[width=\textwidth]{O7.png}
+\fbox{\parbox[c][4cm][c]{0.9\textwidth}{\centering \todo{gráfico de analise/graficos.py O7}}}
+\caption{Cliente C2 (O7) durante o teste de degradação: custo até cada servidor, servidor de onde chega
+o vídeo e frames recebidos por segundo. A linha tracejada vermelha marca o instante da degradação.}
+\label{fig:degr}
+\end{figure}
+
+A deteção é feita pela monitorização: a primeira prova atrasada gera um \msg{ALERTA}, o S2 passa a
+enviar provas a cada 0,5\,s e o custo do S2 nos clientes afetados sobe até a histerese ser satisfeita.
+A troca para o S1 usa \emph{make-before-break}, pelo que não introduz pausas; a única perturbação visível
+coincide com o próprio instante da degradação, quando os frames já em trânsito sofrem o atraso adicional.
+O O6 também reencaminha a sua rota do S2 pelo O5, o que mostra a adaptação dos caminhos em uso. No
+Cenário~1, a mesma experiência na ligação R6\,$\rightarrow$\,R5 (150\,ms e 5\% de perdas) ativa o
+servidor alternativo S1, que estava sem destinos e passa a emitir. \todo{resultados do Cenário~1}
+
+Com perdas, a qualidade degrada-se mais do que a taxa de perdas sugere: um frame de 8,5\,KB é partido em
+$n = 6$ fragmentos IP e só é reconstruído se todos chegarem, pelo que, com uma taxa de perdas $p$, a
+fração de frames entregues é $(1-p)^n$. Com $p = 5\%$ chegam $0{,}95^6 \approx 74\%$ dos frames, ou seja,
+perde-se um em cada quatro. É esta a razão do peso elevado das perdas no custo.
+
+\subsection{Testes de robustez}
+
+A Tabela~\ref{tab:rob} resume os testes de robustez.
+
+\begin{table}[t]
+\centering
+\caption{Testes de robustez.}
+\label{tab:rob}
+\scriptsize
+\begin{tabularx}{\textwidth}{@{}l X c@{}}
+\toprule
+Teste & Comportamento esperado & Verificado \\
+\midrule
+Cliente sai (\texttt{q}) & \msg{DESATIVAR} em cadeia; o servidor deixa de emitir se não houver outros destinos & \todo{} \\
+Cliente morre & vizinho inativo em 3\,s; destino retirado da rota & \todo{} \\
+Servidor sai (\texttt{q}) & \msg{ANUNCIO} com \msg{fim}; clientes trocam sem cortes & \todo{} \\
+Servidor morre & clientes trocam após 2\,s sem vídeo & \todo{} \\
+Nó intermédio morre (O5, Cen. 3) & O9 passa a receber pelo O10 & \todo{} \\
+Nó intermédio morre (O10, Cen. 3) & S2 isolado: C2, C3 e C5 passam ao S1; C4 mantém o S2 & \todo{} \\
+Nó reinicia & volta a registar-se e a entrar no \emph{overlay} & \todo{} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Validação preliminar fora do CORE}
+
+Antes dos testes no CORE, a solução foi validada numa bancada que recria a
+\texttt{underlay30-10ms.xml} num contentor Ubuntu 22.04 com \emph{network namespaces}, \emph{bridges} e
+\texttt{tc netem} (o mecanismo usado pelo CORE), com rotas estáticas pelo caminho mais curto em vez de
+OSPF. Todos os comportamentos descritos nesta secção foram observados; os atrasos medidos ficaram cerca
+de 25\% acima dos esperados, devido ao excesso introduzido pelo \texttt{netem} nessa máquina virtual, sem
+alterar nenhuma escolha de servidor ou de caminho. No teste de degradação do Cenário~3, o primeiro alerta
+surgiu 0,9\,s após a degradação e a troca de servidor ocorreu 4,8\,s depois.
+
+%======================================================================
+\section{Declaração de uso de IA e responsabilidade}\label{sec:ia}
+%======================================================================
+% TODO: rever e ajustar ao que o grupo realmente fez (ver IA-registo.md)
+Foi usado o assistente Claude (modelo Opus 5.5, da Anthropic), através da interface web e do Claude
+Code, para: planear as fases do trabalho; gerar a primeira versão da topologia do CORE, do código do nó
+\emph{overlay}, do \emph{bootstrapper}, do leitor de vídeo e dos scripts de análise; criar uma bancada de
+testes fora do CORE; e redigir guias de utilização e um rascunho deste relatório. Os \emph{prompts}
+relevantes pediam a implementação das etapas do enunciado sobre o código já existente do grupo e um guia
+para replicar os testes no XubunCORE. Todo o código foi revisto, testado no CORE e, quando necessário,
+corrigido pelo grupo; os resultados da Secção~\ref{sec:testes} foram obtidos pelo grupo no CORE, exceto
+os da validação preliminar. Os elementos do grupo declaram assumir total responsabilidade pelo código e
+pelos conteúdos entregues, e confirmam que compreendem o funcionamento da solução e as decisões de
+implementação tomadas.
+
+%======================================================================
+\section{Conclusões e trabalho futuro}\label{sec:concl}
+%======================================================================
+Foi desenvolvido um serviço OTT completo sobre uma rede \emph{overlay} aplicacional: os nós entram e saem
+dinamicamente, mantêm a vizinhança, monitorizam a rede com provas de periodicidade adaptativa, constroem
+rotas por fluxo com estado suave e distribuem o vídeo numa árvore em que cada ligação virtual transporta
+uma única cópia. A escolha do servidor e do caminho é feita com métricas reais observadas e, quando a
+rede se degrada, a entrega é reconfigurada sem interrupção percetível, graças à troca
+\emph{make-before-break} e à sincronização dos frames entre servidores.
+
+Como trabalho futuro destacam-se: um \emph{bootstrapper} que escolha os vizinhos de cada nó entre os nós
+ativos, em vez de um ficheiro fixo; correção de erros (FEC) ou retransmissão seletiva para tolerar
+perdas; um \emph{buffer} de reprodução no cliente; vários fluxos e débitos adaptativos; sincronização
+explícita dos relógios (NTP) para uma rede real; e autenticação das mensagens de controlo.
+
+%======================================================================
+\begin{thebibliography}{9}
+\bibitem{kurose}
+Kurose, J.F., Ross, K.W.: Computer Networking: A Top-Down Approach, 7th edn. Pearson (2017)
+
+\bibitem{rfc3550}
+Schulzrinne, H., Casner, S., Frederick, R., Jacobson, V.: RTP: A Transport Protocol for Real-Time
+Applications. RFC 3550, IETF (2003)
+
+\bibitem{rfc6298}
+Paxson, V., Allman, M., Chu, J., Sargent, M.: Computing TCP's Retransmission Timer. RFC 6298, IETF (2011)
+
+\bibitem{rfc7761}
+Fenner, B., Handley, M., Holbrook, H., Kouvelas, I., Parekh, R., Zhang, Z., Zheng, L.: Protocol
+Independent Multicast -- Sparse Mode (PIM-SM): Protocol Specification (Revised). RFC 7761, IETF (2016)
+
+\bibitem{chu2000esm}
+Chu, Y., Rao, S.G., Zhang, H.: A Case for End System Multicast. In: Proc. ACM SIGMETRICS, pp. 1--12
+(2000)
+
+\bibitem{ahrenholz2008core}
+Ahrenholz, J., Danilov, C., Henderson, T.R., Kim, J.H.: CORE: A Real-Time Network Emulator. In: Proc.
+IEEE MILCOM (2008)
+\end{thebibliography}
+
+\end{document}

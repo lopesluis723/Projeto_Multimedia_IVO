@@ -1,0 +1,11 @@
+{
+  "descricao": "Cenario 1: 1 servidor, 1 no intermedio, 2 clientes; depois o S2 liga-se ao no intermedio",
+  "bootstrapper": "10.0.1.10",
+  "nos": {
+    "O1":  {"maquina": "S1",  "papel": "servidor",   "ip": "10.0.1.10",    "vizinhos": ["O5"]},
+    "O5":  {"maquina": "R5",  "papel": "intermedio", "ip": "192.168.0.14", "vizinhos": ["O1", "O7", "O11", "O12"]},
+    "O7":  {"maquina": "PC2", "papel": "cliente",    "ip": "10.0.3.20",    "vizinhos": ["O5"]},
+    "O11": {"maquina": "PC5", "papel": "cliente",    "ip": "10.0.10.20",   "vizinhos": ["O5"]},
+    "O12": {"maquina": "S2",  "papel": "servidor",   "ip": "10.0.6.10",    "vizinhos": ["O5"], "depois": true}
+  }
+}
