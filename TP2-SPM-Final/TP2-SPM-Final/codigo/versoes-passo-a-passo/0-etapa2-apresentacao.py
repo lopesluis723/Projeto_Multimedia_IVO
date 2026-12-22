@@ -1,0 +1,361 @@
+#!/usr/bin/env python3
+# ott.py - no da rede overlay
+#   Fase 1: vizinhos, HELLO, bootstrapper
+#   Fase 2 (passo 1): PROVA por inundacao controlada e tabela de metricas
+#   Fase 2 (passo 2): media do atraso, variacao (jitter) e perdas
+#   Fase 2 (passo 3): periodicidade adaptativa das PROVAs com ALERTA
+# Uso:  python3 -u ott.py --id O5 --bootstrap 10.0.1.10
+#       python3 -u ott.py --id O1 --bootstrap 10.0.1.10 --servidor
+
+import argparse
+import json
+import socket
+import threading
+import time
+
+PORTA = 6000          # porta UDP do overlay (igual em todos os nos)
+PORTA_BOOT = 5000     # porta TCP do bootstrapper
+INTERVALO_HELLO = 1   # envia HELLO a cada 1 s
+TEMPO_MORTO = 3       # vizinho sem HELLO ha 3 s = inativo
+T_INICIAL = 1        # o servidor comeca a enviar uma PROVA a cada 1 s...
+T_MIN = 0.5          # ...desce para 0,5 s quando recebe um ALERTA...
+T_MAX = 4            # ...e sobe ate 4 s quando a rede esta estavel
+ESTAVEL = 10         # 10 s sem ALERTAs = rede estavel (o servidor duplica o T)
+VALIDADE_PROVA = 3   # medida sem PROVA nova ha 3 x T deixa de contar
+DEGRADA_FATOR = 1.5  # degradacao: amostra > 1,5 x media...
+DEGRADA_MIN_MS = 5   # ...e pelo menos 5 ms acima da media
+ALERTA_INTERVALO = 2 # cada no envia no maximo 1 ALERTA por servidor a cada 2 s
+PESO_NOVA = 0.2       # media: 20% vem da amostra nova, 80% da media antiga
+JANELA_PERDAS = 20    # perdas contadas nas ultimas 20 PROVAs de cada servidor
+
+
+class No:
+    def __init__(self, ident, vizinhos, bootstrap=None, servidor=False):
+        self.id = ident
+        self.bootstrap = bootstrap     # IP do bootstrapper (None na Estrategia 1)
+        self.servidor = servidor       # True se este no for um servidor de video
+        self.inicio = time.time()      # hora de arranque (distingue reinicios do servidor)
+        self.seq = 0                   # numero da ultima PROVA enviada (so servidores)
+        # metricas[servidor][vizinho] = {"atraso" (media), "amostra", "jitter", "saltos", "ultimo"}
+        self.metricas = {}
+        # ultima PROVA vista de cada servidor: servidor -> (inicio, seq)
+        self.vistas = {}
+        # numeros (seq) das PROVAs recebidas de cada servidor, para contar perdas
+        self.recebidas = {}
+        # periodicidade adaptativa
+        self.intervalo = T_INICIAL      # T atual (so usado nos servidores)
+        self.ultimo_alerta = 0          # servidor: quando recebeu o ultimo ALERTA
+        self.ultima_mudanca = time.time()
+        self.alertas_enviados = {}      # no: servidor -> quando lhe enviei o ultimo ALERTA
+        self.t_servidor = {}            # no: servidor -> o T dele (vem nas PROVAs)
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("0.0.0.0", PORTA))
+        # tabela de vizinhos: id -> {"ip", "ultimo", "ativo", "atraso"}
+        self.vizinhos = {}
+        for v_id, v_ip in vizinhos.items():
+            self.vizinhos[v_id] = {"ip": v_ip, "ultimo": 0, "ativo": False, "atraso": None}
+        self.lock = threading.Lock()   # varias threads mexem na tabela
+        self.a_correr = True
+        # cada tipo de mensagem tem a sua funcao
+        self.tratadores = {"HELLO": self.tratar_hello, "ADEUS": self.tratar_adeus,
+                           "PROVA": self.tratar_prova, "ALERTA": self.tratar_alerta}
+
+    # ---------- envio e rececao ----------
+    def enviar(self, ip, msg):
+        # 1.o byte "C" = mensagem de controlo (JSON); "D" ficara para o video
+        self.sock.sendto(b"C" + json.dumps(msg).encode(), (ip, PORTA))
+
+    def receber(self):
+        while self.a_correr:
+            try:
+                dados, (ip, _) = self.sock.recvfrom(65535)
+            except OSError:
+                break                       # socket fechado ao sair
+            if dados[:1] != b"C":
+                continue                    # dados de video: Fase 4
+            msg = json.loads(dados[1:])
+            tratador = self.tratadores.get(msg.get("tipo"))
+            if tratador:
+                tratador(msg, ip)
+
+    # ---------- HELLO ----------
+    def ciclo_hello(self):
+        while self.a_correr:
+            for v in list(self.vizinhos.values()):
+                self.enviar(v["ip"], {"tipo": "HELLO", "de": self.id, "t": time.time()})
+            time.sleep(INTERVALO_HELLO)
+
+    def tratar_hello(self, msg, ip):
+        v_id = msg["de"]                    # quem enviou vem no campo "de", nao no IP
+        with self.lock:
+            v = self.vizinhos.get(v_id)
+            if v is None:
+                return                      # nao e nosso vizinho: ignora
+            v["ultimo"] = time.time()
+            v["atraso"] = (time.time() - msg["t"]) * 1000   # em ms
+            if not v["ativo"]:
+                v["ativo"] = True
+                print(f"[+] vizinho {v_id} ativo ({ip})")
+
+    def tratar_adeus(self, msg, ip):
+        with self.lock:
+            v = self.vizinhos.get(msg["de"])
+            if v and v["ativo"]:
+                v["ativo"] = False
+                print(f"[-] vizinho {msg['de']} saiu (ADEUS)")
+
+    # ---------- PROVA (Fase 2): monitorizacao da rede ----------
+    def ciclo_prova(self):
+        # so corre nos servidores: cria uma PROVA nova a cada T segundos (T adaptativo)
+        while self.a_correr:
+            self.seq += 1
+            prova = {"tipo": "PROVA", "de": self.id, "servidor": self.id,
+                     "inicio": self.inicio, "seq": self.seq, "saltos": 0,
+                     "t_envio": time.time(), "intervalo": self.intervalo}
+            for v_id in self.vizinhos_ativos():
+                self.enviar(self.vizinhos[v_id]["ip"], prova)
+
+            # esperar T, aos bocadinhos: se chegar um ALERTA a meio, o T novo conta logo
+            enviada = time.time()
+            while self.a_correr and time.time() - enviada < self.intervalo:
+                time.sleep(0.1)
+
+            # rede estavel ha ESTAVEL segundos? entao duplica o T (ate T_MAX)
+            agora = time.time()
+            with self.lock:
+                if (self.intervalo < T_MAX and agora - self.ultimo_alerta > ESTAVEL
+                        and agora - self.ultima_mudanca > ESTAVEL):
+                    self.intervalo = min(T_MAX, self.intervalo * 2)
+                    self.ultima_mudanca = agora
+                    print(f"[*] rede estavel: PROVA a cada {self.intervalo:g} s")
+
+    def tratar_prova(self, msg, ip):
+        v_id = msg["de"]            # vizinho que me passou a PROVA
+        s = msg["servidor"]         # servidor que a criou
+        if s == self.id or v_id not in self.vizinhos:
+            return                  # e minha (deu a volta) ou de um desconhecido
+
+        amostra = (time.time() - msg["t_envio"]) * 1000     # atraso desta PROVA, em ms
+        degradou = None             # motivo de ALERTA, se a rede piorou
+
+        # 1) apontar SEMPRE a medida por este vizinho
+        with self.lock:
+            m = self.metricas.setdefault(s, {}).get(v_id)
+            if m is None:
+                # primeira medida por este vizinho: a media comeca na propria amostra
+                m = {"atraso": amostra, "jitter": 0.0}
+                self.metricas[s][v_id] = m
+            else:
+                # piorou? (amostra bem acima da media)
+                if amostra > DEGRADA_FATOR * m["atraso"] and amostra - m["atraso"] >= DEGRADA_MIN_MS:
+                    degradou = f"atraso {amostra:.0f} ms (media {m['atraso']:.0f} ms) por {v_id}"
+                # media movel: mistura 20% da amostra nova com 80% da media antiga
+                m["jitter"] = (1 - PESO_NOVA) * m["jitter"] + PESO_NOVA * abs(amostra - m["atraso"])
+                m["atraso"] = (1 - PESO_NOVA) * m["atraso"] + PESO_NOVA * amostra
+            m["amostra"] = amostra
+            m["saltos"] = msg["saltos"] + 1
+            m["ultimo"] = time.time()
+            # a medida fica antiga ao fim de 3 x T (o T vem na propria PROVA)
+            m["validade"] = VALIDADE_PROVA * msg.get("intervalo", T_INICIAL)
+
+            # 2) e nova? (servidor reiniciado = inicio maior; senao, seq maior)
+            anterior = self.vistas.get(s, (0, 0))
+            nova = (msg["inicio"], msg["seq"]) > anterior
+            if nova:
+                if msg["inicio"] != anterior[0]:
+                    self.recebidas[s] = set()       # servidor (re)arrancou: recomeca a contagem
+                elif msg["seq"] > anterior[1] + 1:
+                    degradou = f"faltam {msg['seq'] - anterior[1] - 1} PROVA(s)"
+                self.vistas[s] = (msg["inicio"], msg["seq"])
+                self.t_servidor[s] = msg.get("intervalo", T_INICIAL)
+            # apontar que esta PROVA chegou (por qualquer caminho) e esquecer as muito antigas
+            if msg["inicio"] == self.vistas[s][0]:
+                rec = self.recebidas.setdefault(s, set())
+                rec.add(msg["seq"])
+                ultimo_seq = self.vistas[s][1]
+                for velho in [q for q in rec if q <= ultimo_seq - JANELA_PERDAS]:
+                    rec.discard(velho)
+
+        # 3) so reencaminho se for nova, e nunca para quem ma mandou
+        if nova:
+            copia = dict(msg, de=self.id, saltos=msg["saltos"] + 1)
+            for outro in self.vizinhos_ativos():
+                if outro != v_id:
+                    self.enviar(self.vizinhos[outro]["ip"], copia)
+
+        # 4) se a rede piorou, avisar o servidor
+        if degradou:
+            self.enviar_alerta(s, degradou)
+
+    # ---------- ALERTA (Fase 2, passo 3): periodicidade adaptativa ----------
+    def melhor_vizinho(self, s):
+        # vizinho com menor atraso medio ate ao servidor s (so medidas recentes)
+        agora = time.time()
+        validas = {v: m for v, m in self.metricas.get(s, {}).items()
+                   if agora - m["ultimo"] <= m["validade"]}
+        return min(validas, key=lambda v: validas[v]["atraso"], default=None)
+
+    def enviar_alerta(self, s, motivo):
+        agora = time.time()
+        with self.lock:
+            if agora - self.alertas_enviados.get(s, 0) < ALERTA_INTERVALO:
+                return                      # ja avisei ha pouco: nao inundar o servidor
+            self.alertas_enviados[s] = agora
+            destino = self.melhor_vizinho(s)
+        if destino:
+            print(f"[!] rede piorou ({motivo}): ALERTA para {s} via {destino}")
+            self.enviar(self.vizinhos[destino]["ip"],
+                        {"tipo": "ALERTA", "de": self.id, "servidor": s,
+                         "detetado_por": self.id, "motivo": motivo, "saltos": 0})
+
+    def tratar_alerta(self, msg, ip):
+        s = msg["servidor"]
+        if s == self.id:
+            # sou o servidor: passo a enviar PROVAs mais depressa
+            with self.lock:
+                self.ultimo_alerta = time.time()
+                if self.intervalo != T_MIN:
+                    self.intervalo = T_MIN
+                    self.ultima_mudanca = time.time()
+                    print(f"[!] ALERTA de {msg['detetado_por']} ({msg['motivo']}): "
+                          f"PROVA a cada {T_MIN:g} s")
+            return
+        # nao sou o servidor: passo o ALERTA ao meu melhor vizinho ate ele
+        if msg["saltos"] >= 16:
+            return                          # seguranca contra ciclos
+        with self.lock:
+            destino = self.melhor_vizinho(s)
+        if destino and destino != msg["de"]:
+            self.enviar(self.vizinhos[destino]["ip"],
+                        dict(msg, de=self.id, saltos=msg["saltos"] + 1))
+
+    def vizinhos_ativos(self):
+        with self.lock:
+            return [v_id for v_id, v in self.vizinhos.items() if v["ativo"]]
+
+    def perdas(self, s):
+        # fracao das ultimas JANELA_PERDAS PROVAs do servidor s que nao chegaram
+        ultimo_seq = self.vistas[s][1]
+        esperadas = range(max(1, ultimo_seq - JANELA_PERDAS + 1), ultimo_seq + 1)
+        chegaram = sum(1 for q in esperadas if q in self.recebidas.get(s, ()))
+        return 1 - chegaram / len(esperadas)
+
+    def mostrar_metricas(self):
+        agora = time.time()
+        with self.lock:
+            if self.servidor:
+                print(f"Sou servidor: envio uma PROVA a cada {self.intervalo:g} s")
+            if not self.metricas and not self.servidor:
+                print("Ainda nao chegou nenhuma PROVA")
+            for s, por_vizinho in self.metricas.items():
+                # so contam medidas recentes (ate 3 x T sem PROVA nova por esse vizinho)
+                validas = {v: m for v, m in por_vizinho.items()
+                           if agora - m["ultimo"] <= m["validade"]}
+                # o melhor e o de menor atraso MEDIO (nao o da ultima amostra)
+                melhor = self.melhor_vizinho(s)
+                print(f"Servidor {s}:  PROVA a cada {self.t_servidor.get(s, T_INICIAL):g} s,"
+                      f"  perdas {self.perdas(s) * 100:.0f}% (ultimas {JANELA_PERDAS} PROVAs)")
+                for v, m in por_vizinho.items():
+                    estado = "<- melhor" if v == melhor else ("" if v in validas else "(antiga)")
+                    print(f"  por {v:4} media {m['atraso']:7.2f} ms  (ultima {m['amostra']:7.2f})"
+                          f"  variacao {m['jitter']:5.2f} ms  {m['saltos']} saltos  {estado}")
+
+    # ---------- vigiar vizinhos ----------
+    def vigiar(self):
+        while self.a_correr:
+            agora = time.time()
+            with self.lock:
+                for v_id, v in self.vizinhos.items():
+                    if v["ativo"] and agora - v["ultimo"] > TEMPO_MORTO:
+                        v["ativo"] = False
+                        print(f"[-] vizinho {v_id} caiu (sem HELLO ha {TEMPO_MORTO} s)")
+            time.sleep(1)
+
+    # ---------- comandos do teclado ----------
+    def mostrar_vizinhos(self):
+        print(f"Vizinhos de {self.id}:")
+        with self.lock:
+            for v_id, v in self.vizinhos.items():
+                estado = "ativo" if v["ativo"] else "inativo"
+                atraso = f"{v['atraso']:.2f} ms" if v["atraso"] is not None else "-"
+                print(f"  {v_id:4} {v['ip']:12} {estado:8} atraso HELLO: {atraso}")
+
+    def sair(self):
+        for v in self.vizinhos.values():
+            self.enviar(v["ip"], {"tipo": "ADEUS", "de": self.id})
+        if self.bootstrap:
+            try:
+                falar_bootstrapper(self.bootstrap, {"tipo": "SAIDA", "id": self.id}, esperar_resposta=False)
+            except OSError:
+                pass                        # bootstrapper em baixo: nao faz mal
+        self.a_correr = False
+        self.sock.close()
+        print(f"[*] {self.id} terminou")
+
+    def arrancar(self):
+        funcoes = [self.receber, self.ciclo_hello, self.vigiar]
+        if self.servidor:
+            funcoes.append(self.ciclo_prova)     # so os servidores criam PROVAs
+        for funcao in funcoes:
+            threading.Thread(target=funcao, daemon=True).start()
+        papel = "SERVIDOR" if self.servidor else "no"
+        print(f"[*] {self.id} ({papel}) na porta UDP {PORTA}  (v = vizinhos, m = metricas, q = sair)")
+        try:
+            while True:
+                cmd = input().strip()
+                if cmd == "v":
+                    self.mostrar_vizinhos()
+                elif cmd == "m":
+                    self.mostrar_metricas()
+                elif cmd == "q":
+                    break
+        except (KeyboardInterrupt, EOFError):
+            pass
+        self.sair()
+
+
+# ---------- bootstrapper (Estrategia 2) ----------
+def falar_bootstrapper(ip, msg, esperar_resposta=True):
+    # abre uma ligacao TCP, envia uma linha de JSON e (opcionalmente) le a resposta
+    with socket.create_connection((ip, PORTA_BOOT), timeout=3) as s:
+        s.sendall((json.dumps(msg) + "\n").encode())
+        if esperar_resposta:
+            return json.loads(s.makefile("r").readline())
+
+
+def pedir_vizinhos(ip_boot, ident):
+    while True:
+        try:
+            resp = falar_bootstrapper(ip_boot, {"tipo": "REGISTO", "id": ident})
+            if resp["tipo"] == "VIZINHOS":
+                print(f"[*] registado no bootstrapper {ip_boot}")
+                return {v["id"]: v["ip"] for v in resp["vizinhos"]}
+            print(f"[!] bootstrapper recusou: {resp.get('motivo')}")
+            raise SystemExit(1)
+        except (OSError, ValueError):
+            print("[!] bootstrapper nao responde, nova tentativa em 2 s")
+            time.sleep(2)
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--id", required=True)
+    grupo = p.add_mutually_exclusive_group(required=True)
+    grupo.add_argument("--config", help="Estrategia 1: ler vizinhos do ficheiro")
+    grupo.add_argument("--bootstrap", help="Estrategia 2: IP do bootstrapper")
+    p.add_argument("--servidor", action="store_true", help="este no e um servidor (envia PROVAs)")
+    a = p.parse_args()
+
+    if a.bootstrap:
+        # Estrategia 2: pergunta os vizinhos ao bootstrapper
+        vizinhos = pedir_vizinhos(a.bootstrap, a.id)
+    else:
+        # Estrategia 1 (manual): le os vizinhos do ficheiro do cenario
+        with open(a.config) as f:
+            nos = json.load(f)["nos"]
+        vizinhos = {v: nos[v]["ip"] for v in nos[a.id]["vizinhos"]}
+    No(a.id, vizinhos, a.bootstrap, a.servidor).arrancar()
+
+
+if __name__ == "__main__":
+    main()
